@@ -1,0 +1,64 @@
+# Bug Bounty Scope Configuration
+# Edit this file to define your target scope
+
+scope:
+  name: "My Bug Bounty Program"
+  
+  # In-scope domains (wildcards supported)
+  includes:
+    - "*.example.com"
+    - "example.com"
+    - "api.example.com"
+  
+  # Out-of-scope (never scan these)
+  excludes:
+    - "*.gov"
+    - "*.edu"
+    - "*.mil"
+    - "login.example.com"    # Example: exclude auth pages
+    - "admin.example.com"    # Example: exclude admin panels
+
+  # IP ranges (CIDR notation)
+  ip_ranges:
+    - "10.0.0.0/24"          # Example range
+
+  # Excluded IPs
+  excluded_ips:
+    - "10.0.0.1"             # Example: exclude gateway
+
+# Scan settings per target type
+settings:
+  # Web application scanning
+  web:
+    ports: [80, 443, 8080, 8443]
+    follow_redirects: true
+    max_depth: 3
+  
+  # Infrastructure scanning
+  infra:
+    # Common ports for initial scan
+    ports: "21,22,23,25,53,80,110,111,135,139,143,443,445,993,995,1723,3306,3389,5432,5900,8080,8443"
+    # Full port scan (use sparingly)
+    full_ports: "1-65535"
+
+# Nuclei template categories to run
+nuclei:
+  # Always run these
+  default_tags:
+    - cve
+    - exposure
+    - misconfig
+    - default-login
+    - takeover
+  
+  # Skip these (noisy or dangerous)
+  skip_tags:
+    - dos
+    - fuzz
+    - intrusive
+
+# Rate limits (respect target)
+rate_limits:
+  requests_per_second: 10
+  concurrent_hosts: 5
+  delay_between_hosts: 2  # seconds

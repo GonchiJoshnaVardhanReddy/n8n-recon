@@ -1,0 +1,8 @@
+# Target Domains - One per line
+# Lines starting with # are comments
+# Wildcards are NOT supported here - use scope.yaml for wildcards
+
+# Example targets (replace with your actual targets):
+example.com
+api.example.com
+app.example.com

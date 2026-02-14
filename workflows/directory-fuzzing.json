@@ -1,0 +1,163 @@
+{
+  "name": "Directory Fuzzing",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "fuzz",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [260, 300],
+      "webhookId": "fuzz-webhook"
+    },
+    {
+      "parameters": {},
+      "id": "manual-trigger",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [260, 480]
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineAll",
+        "options": {}
+      },
+      "id": "merge",
+      "name": "Merge",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 2,
+      "position": [480, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Initialize directory fuzzing scan\n// Accepts: target (URL), wordlist (optional: common, directories, custom path)\n\nconst input = $input.first().json;\nlet target = input.body?.target || input.target;\nlet wordlist = input.body?.wordlist || input.wordlist || 'common';\n\nif (!target) {\n  throw new Error('No target provided. POST with {\"target\": \"https://example.com\", \"wordlist\": \"directories\"}');\n}\n\n// Ensure target is a URL\nif (!target.startsWith('http')) {\n  target = `https://${target}`;\n}\n\n// Map wordlist names to paths\nconst wordlists = {\n  'common': '/data/wordlists/common.txt',\n  'directories': '/data/wordlists/directories.txt',\n  'small': '/data/wordlists/subdomains-5000.txt'\n};\n\nconst wordlistPath = wordlists[wordlist] || wordlist;\n\nconst scanId = `fuzz_${Date.now()}`;\n\nconsole.log(`[+] Starting directory fuzz on: ${target}`);\nconsole.log(`[*] Using wordlist: ${wordlistPath}`);\n\nreturn {\n  json: {\n    target,\n    wordlistPath,\n    scanId,\n    timestamp: new Date().toISOString(),\n    results: {\n      found: [],\n      interesting: []\n    }\n  }\n};"
+      },
+      "id": "init",
+      "name": "Initialize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [700, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Run ffuf directory fuzzing\nconst { execSync } = require('child_process');\nconst fs = require('fs');\nconst data = $input.first().json;\n\nconsole.log(`[+] Running ffuf on ${data.target}...`);\n\nlet found = [];\n\ntry {\n  // Check if wordlist exists\n  if (!fs.existsSync(data.wordlistPath)) {\n    console.log(`[!] Wordlist not found: ${data.wordlistPath}`);\n    console.log('[*] Using fallback common wordlist');\n    data.wordlistPath = '/data/wordlists/common.txt';\n  }\n\n  // Run ffuf with JSON output\n  const ffufCmd = `ffuf -u ${data.target}/FUZZ -w ${data.wordlistPath} -mc 200,201,204,301,302,307,401,403,405,500 -t 50 -timeout 10 -json 2>/dev/null || true`;\n  \n  const result = execSync(ffufCmd, {\n    timeout: 600000, // 10 minutes\n    maxBuffer: 100 * 1024 * 1024\n  }).toString().trim();\n  \n  // Parse ffuf JSON output\n  try {\n    const ffufResult = JSON.parse(result);\n    if (ffufResult.results) {\n      found = ffufResult.results.map(r => ({\n        url: r.url,\n        status: r.status,\n        length: r.length,\n        words: r.words,\n        lines: r.lines,\n        redirectLocation: r.redirectlocation || null\n      }));\n    }\n  } catch (e) {\n    // Try line-by-line parsing if full JSON fails\n    result.split('\\n').filter(l => l.includes('\"status\"')).forEach(line => {\n      try {\n        const parsed = JSON.parse(line);\n        found.push({\n          url: parsed.url,\n          status: parsed.status,\n          length: parsed.length\n        });\n      } catch (e) {}\n    });\n  }\n  \n  console.log(`[+] Found ${found.length} endpoints`);\n  \n} catch (e) {\n  console.log(`[!] ffuf error: ${e.message}`);\n}\n\n// Categorize interesting findings\nconst interesting = found.filter(f => \n  f.status === 200 || \n  f.status === 401 || \n  f.status === 403 || \n  f.status === 500 ||\n  (f.url && /admin|config|backup|api|upload|debug|test|.git|.env/i.test(f.url))\n);\n\ndata.results.found = found;\ndata.results.interesting = interesting;\ndata.results.totalFound = found.length;\ndata.results.interestingCount = interesting.length;\n\nreturn { json: data };"
+      },
+      "id": "ffuf-scan",
+      "name": "FFUF Scan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Generate summary\nconst fs = require('fs');\nconst data = $input.first().json;\n\nconst byStatus = {};\ndata.results.found.forEach(f => {\n  byStatus[f.status] = (byStatus[f.status] || 0) + 1;\n});\n\ndata.summary = {\n  target: data.target,\n  scanId: data.scanId,\n  timestamp: data.timestamp,\n  completedAt: new Date().toISOString(),\n  stats: {\n    totalFound: data.results.totalFound,\n    interesting: data.results.interestingCount,\n    byStatus: byStatus\n  },\n  topFindings: data.results.interesting.slice(0, 20)\n};\n\n// Save results\ntry {\n  const resultsDir = '/data/recon';\n  if (!fs.existsSync(resultsDir)) fs.mkdirSync(resultsDir, { recursive: true });\n  const hostname = new URL(data.target).hostname;\n  const filename = `${resultsDir}/fuzz_${hostname.replace(/[^a-zA-Z0-9]/g, '_')}_${data.scanId}.json`;\n  fs.writeFileSync(filename, JSON.stringify(data, null, 2));\n  data.resultsFile = filename;\n  console.log(`[+] Results saved to: ${filename}`);\n} catch (e) {\n  console.log(`[!] Save error: ${e.message}`);\n}\n\ndata.status = 'complete';\n\nreturn { json: data };"
+      },
+      "id": "generate-summary",
+      "name": "Generate Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 380]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.DISCORD_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"embeds\": [\n    {\n      \"title\": \"📂 Directory Fuzzing Complete\",\n      \"description\": \"Fuzzed **{{ $json.target }}**\",\n      \"color\": 3066993,\n      \"fields\": [\n        {\n          \"name\": \"📊 Results\",\n          \"value\": \"Total Found: **{{ $json.summary.stats.totalFound }}**\\nInteresting: **{{ $json.summary.stats.interesting }}**\",\n          \"inline\": true\n        },\n        {\n          \"name\": \"📈 By Status\",\n          \"value\": \"{{ Object.entries($json.summary.stats.byStatus || {}).map(([k,v]) => `${k}: ${v}`).join('\\\\n') || 'N/A' }}\",\n          \"inline\": true\n        },\n        {\n          \"name\": \"🎯 Top Findings\",\n          \"value\": \"{{ $json.summary.topFindings.slice(0, 8).map(f => `[${f.status}] ${f.url.split('/').pop()}`).join('\\\\n') || 'None' }}\",\n          \"inline\": false\n        }\n      ],\n      \"timestamp\": \"{{ $json.summary.completedAt }}\",\n      \"footer\": {\n        \"text\": \"Scan ID: {{ $json.scanId }}\"\n      }\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "discord-notify",
+      "name": "Discord Notify",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1360, 380]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge": {
+      "main": [
+        [
+          {
+            "node": "Initialize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Initialize": {
+      "main": [
+        [
+          {
+            "node": "FFUF Scan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "FFUF Scan": {
+      "main": [
+        [
+          {
+            "node": "Generate Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Summary": {
+      "main": [
+        [
+          {
+            "node": "Discord Notify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "fuzzing",
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "updatedAt": "2024-01-01T00:00:00.000Z"
+    }
+  ]
+}

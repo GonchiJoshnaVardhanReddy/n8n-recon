@@ -1,0 +1,227 @@
+{
+  "name": "Subdomain Monitor",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 12
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Every 12 Hours",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.1,
+      "position": [260, 300]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "monitor-subdomains",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [260, 480],
+      "webhookId": "subdomain-monitor"
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineAll",
+        "options": {}
+      },
+      "id": "merge-triggers",
+      "name": "Merge",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 2,
+      "position": [480, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Load targets from config file\nconst { execSync } = require('child_process');\nconst fs = require('fs');\n\nlet targets = [];\n\ntry {\n  const targetsFile = fs.readFileSync('/config/targets.txt', 'utf8');\n  targets = targetsFile.split('\\n')\n    .map(line => line.trim())\n    .filter(line => line && !line.startsWith('#'));\n} catch (e) {\n  console.log('Could not read targets file:', e.message);\n}\n\nif (targets.length === 0) {\n  throw new Error('No targets found in /config/targets.txt');\n}\n\nconst timestamp = new Date().toISOString();\nconst monitorId = `monitor_${Date.now()}`;\n\nconsole.log(`[+] Monitoring ${targets.length} targets for new subdomains`);\n\nreturn targets.map(target => ({\n  json: {\n    target,\n    monitorId,\n    timestamp\n  }\n}));"
+      },
+      "id": "load-targets",
+      "name": "Load Targets",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [700, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Enumerate subdomains and compare with previous results\nconst { execSync } = require('child_process');\nconst fs = require('fs');\nconst target = $input.first().json.target;\nconst monitorId = $input.first().json.monitorId;\n\nconsole.log(`[+] Enumerating subdomains for: ${target}`);\n\nconst subdomainFile = `/data/recon/subdomains_${target.replace(/[^a-zA-Z0-9]/g, '_')}.txt`;\nlet previousSubs = new Set();\n\n// Load previous subdomains\ntry {\n  if (fs.existsSync(subdomainFile)) {\n    const content = fs.readFileSync(subdomainFile, 'utf8');\n    content.split('\\n').filter(s => s).forEach(s => previousSubs.add(s));\n    console.log(`[*] Loaded ${previousSubs.size} previous subdomains`);\n  }\n} catch (e) {\n  console.log('[*] No previous subdomain data found');\n}\n\n// Current enumeration\nlet currentSubs = new Set();\n\ntry {\n  // Subfinder\n  const subfinder = execSync(`subfinder -d ${target} -silent -all 2>/dev/null || true`, {\n    timeout: 300000,\n    maxBuffer: 50 * 1024 * 1024\n  }).toString().trim();\n  subfinder.split('\\n').filter(s => s).forEach(s => currentSubs.add(s));\n} catch (e) {\n  console.log(`[!] Subfinder error: ${e.message}`);\n}\n\ntry {\n  // Amass (passive only for speed)\n  const amass = execSync(`amass enum -passive -d ${target} -timeout 5 2>/dev/null || true`, {\n    timeout: 600000,\n    maxBuffer: 50 * 1024 * 1024\n  }).toString().trim();\n  amass.split('\\n').filter(s => s).forEach(s => currentSubs.add(s));\n} catch (e) {\n  console.log(`[!] Amass error: ${e.message}`);\n}\n\ntry {\n  // Assetfinder\n  const assetfinder = execSync(`assetfinder --subs-only ${target} 2>/dev/null || true`, {\n    timeout: 120000,\n    maxBuffer: 20 * 1024 * 1024\n  }).toString().trim();\n  assetfinder.split('\\n').filter(s => s).forEach(s => currentSubs.add(s));\n} catch (e) {\n  console.log(`[!] Assetfinder error: ${e.message}`);\n}\n\n// Find new subdomains\nconst newSubdomains = [...currentSubs].filter(s => !previousSubs.has(s) && s.includes(target));\n\nconsole.log(`[+] Total current: ${currentSubs.size}, New: ${newSubdomains.length}`);\n\n// Save current state\ntry {\n  fs.writeFileSync(subdomainFile, [...currentSubs].filter(s => s.includes(target)).join('\\n'));\n  console.log(`[+] Saved subdomain list to ${subdomainFile}`);\n} catch (e) {\n  console.log(`[!] Could not save subdomains: ${e.message}`);\n}\n\nreturn {\n  json: {\n    target,\n    monitorId,\n    timestamp: $input.first().json.timestamp,\n    totalSubdomains: currentSubs.size,\n    previousCount: previousSubs.size,\n    newSubdomains: newSubdomains,\n    newCount: newSubdomains.length\n  }\n};"
+      },
+      "id": "enumerate-subs",
+      "name": "Enumerate Subdomains",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 380]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-new",
+              "leftValue": "={{ $json.newCount }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-new",
+      "name": "Has New Subs?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1140, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Check new subdomains for live hosts\nconst { execSync } = require('child_process');\nconst fs = require('fs');\nconst data = $input.first().json;\n\nif (data.newSubdomains.length === 0) {\n  return { json: { ...data, liveHosts: [] } };\n}\n\nconsole.log(`[+] Probing ${data.newSubdomains.length} new subdomains...`);\n\nconst tempFile = `/tmp/new_subs_${data.monitorId}.txt`;\nfs.writeFileSync(tempFile, data.newSubdomains.join('\\n'));\n\nlet liveHosts = [];\n\ntry {\n  const httpxResult = execSync(`cat ${tempFile} | httpx -silent -status-code -title -tech-detect -json 2>/dev/null || true`, {\n    timeout: 300000,\n    maxBuffer: 50 * 1024 * 1024\n  }).toString().trim();\n  \n  httpxResult.split('\\n').filter(l => l).forEach(line => {\n    try {\n      const parsed = JSON.parse(line);\n      liveHosts.push({\n        url: parsed.url,\n        status: parsed.status_code,\n        title: parsed.title || '',\n        tech: parsed.tech || []\n      });\n    } catch (e) {}\n  });\n} catch (e) {\n  console.log(`[!] httpx error: ${e.message}`);\n}\n\ntry { fs.unlinkSync(tempFile); } catch (e) {}\n\nconsole.log(`[+] Found ${liveHosts.length} live hosts from new subdomains`);\n\nreturn {\n  json: {\n    ...data,\n    liveHosts: liveHosts,\n    liveCount: liveHosts.length\n  }\n};"
+      },
+      "id": "probe-live",
+      "name": "Probe Live Hosts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 280]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.DISCORD_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"embeds\": [\n    {\n      \"title\": \"🆕 New Subdomains Discovered!\",\n      \"description\": \"Found **{{ $json.newCount }}** new subdomains for **{{ $json.target }}**\",\n      \"color\": 3447003,\n      \"fields\": [\n        {\n          \"name\": \"📊 Statistics\",\n          \"value\": \"Total: **{{ $json.totalSubdomains }}**\\nPrevious: **{{ $json.previousCount }}**\\nNew: **{{ $json.newCount }}**\\nLive: **{{ $json.liveCount || 0 }}**\",\n          \"inline\": true\n        },\n        {\n          \"name\": \"🆕 New Subdomains\",\n          \"value\": \"{{ $json.newSubdomains.slice(0, 10).join('\\\\n') }}{{ $json.newSubdomains.length > 10 ? '\\\\n... and ' + ($json.newSubdomains.length - 10) + ' more' : '' }}\",\n          \"inline\": false\n        }\n      ],\n      \"timestamp\": \"{{ $json.timestamp }}\",\n      \"footer\": {\n        \"text\": \"Subdomain Monitor\"\n      }\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "discord-new-subs",
+      "name": "Discord: New Subs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1580, 280]
+    },
+    {
+      "parameters": {},
+      "id": "no-new-subs",
+      "name": "No New Subdomains",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [1360, 480]
+    }
+  ],
+  "connections": {
+    "Every 12 Hours": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge": {
+      "main": [
+        [
+          {
+            "node": "Load Targets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Targets": {
+      "main": [
+        [
+          {
+            "node": "Enumerate Subdomains",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enumerate Subdomains": {
+      "main": [
+        [
+          {
+            "node": "Has New Subs?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has New Subs?": {
+      "main": [
+        [
+          {
+            "node": "Probe Live Hosts",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No New Subdomains",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Probe Live Hosts": {
+      "main": [
+        [
+          {
+            "node": "Discord: New Subs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "monitoring",
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "updatedAt": "2024-01-01T00:00:00.000Z"
+    }
+  ]
+}

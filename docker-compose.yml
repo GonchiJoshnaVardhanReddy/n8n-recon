@@ -1,0 +1,72 @@
+version: '3.8'
+
+services:
+  n8n-recon:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: n8n-recon
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      # n8n Configuration
+      - N8N_HOST=${N8N_HOST:-localhost}
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=${N8N_PROTOCOL:-http}
+      - WEBHOOK_URL=${WEBHOOK_URL:-http://localhost:5678}
+      - GENERIC_TIMEZONE=${TIMEZONE:-UTC}
+      
+      # Security
+      - N8N_BASIC_AUTH_ACTIVE=${N8N_BASIC_AUTH_ACTIVE:-true}
+      - N8N_BASIC_AUTH_USER=${N8N_BASIC_AUTH_USER:-admin}
+      - N8N_BASIC_AUTH_PASSWORD=${N8N_BASIC_AUTH_PASSWORD:-changeme}
+      
+      # Execution settings (important for long-running recon)
+      - EXECUTIONS_TIMEOUT=${EXECUTIONS_TIMEOUT:-3600}
+      - EXECUTIONS_TIMEOUT_MAX=${EXECUTIONS_TIMEOUT_MAX:-7200}
+      - N8N_PAYLOAD_SIZE_MAX=${N8N_PAYLOAD_SIZE_MAX:-256}
+      
+      # Database (SQLite)
+      - DB_TYPE=sqlite
+      - DB_SQLITE_DATABASE=/data/sqlite/n8n.db
+      
+      # Discord Webhook (for notifications)
+      - DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL}
+      
+      # Tool paths
+      - PATH=/root/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      
+    volumes:
+      # Persistent data
+      - ./data:/data
+      - ./config:/config:ro
+      - ./workflows:/workflows:ro
+      
+      # Tool configurations
+      - nuclei-templates:/root/nuclei-templates
+      
+    networks:
+      - recon-network
+    
+    # Run as root to access recon tools
+    user: root
+    
+    # Security options
+    cap_add:
+      - NET_RAW  # Required for nmap/naabu
+    
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:5678/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+volumes:
+  nuclei-templates:
+    driver: local
+
+networks:
+  recon-network:
+    driver: bridge

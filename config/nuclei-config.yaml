@@ -1,0 +1,45 @@
+# Nuclei Scanner Configuration
+# Normal (balanced) scan intensity
+
+# Severity levels to scan
+severity:
+  - critical
+  - high
+  - medium
+  - low
+
+# Rate limiting (balanced)
+rate-limit: 150
+bulk-size: 25
+concurrency: 25
+
+# Timeouts
+timeout: 10
+retries: 2
+
+# Output
+silent: false
+no-color: false
+json: true
+
+# Templates
+automatic-scan: true
+new-templates: true
+
+# Interactsh (for OOB testing)
+interactsh-server: "oast.pro"
+interactsh-eviction: 60
+
+# Headers
+header:
+  - "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+# Exclude templates (reduce noise)
+exclude-tags:
+  - dos
+  - fuzz
+  - brute-force
+
+# Statistics
+stats: true
+stats-interval: 10

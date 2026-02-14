@@ -1,0 +1,280 @@
+{
+  "name": "Focused Vulnerability Scanner",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "vuln-scan",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [260, 300],
+      "webhookId": "vuln-scan"
+    },
+    {
+      "parameters": {},
+      "id": "manual-trigger",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [260, 480]
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineAll",
+        "options": {}
+      },
+      "id": "merge-triggers",
+      "name": "Merge",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 2,
+      "position": [480, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Initialize focused vulnerability scan\n// Accepts: target (URL or domain), scanType (xss, sqli, lfi, ssrf, all, cve, takeover)\n\nconst input = $input.first().json;\nlet target = input.body?.target || input.target;\nlet scanType = input.body?.scanType || input.scanType || 'all';\n\nif (!target) {\n  throw new Error('No target provided. POST with {\"target\": \"https://example.com\", \"scanType\": \"xss\"}');\n}\n\nconst scanId = `focused_${Date.now()}`;\nconst validTypes = ['xss', 'sqli', 'lfi', 'ssrf', 'all', 'cve', 'takeover', 'exposed', 'misconfig'];\n\nif (!validTypes.includes(scanType)) {\n  scanType = 'all';\n}\n\nconsole.log(`[+] Starting focused ${scanType} scan on: ${target}`);\n\nreturn {\n  json: {\n    target,\n    scanType,\n    scanId,\n    timestamp: new Date().toISOString(),\n    results: {\n      vulnerabilities: [],\n      urls_tested: 0\n    }\n  }\n};"
+      },
+      "id": "init-scan",
+      "name": "Initialize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [700, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Collect URLs for testing\nconst { execSync } = require('child_process');\nconst fs = require('fs');\nconst data = $input.first().json;\nconst target = data.target;\n\nconsole.log(`[+] Collecting URLs for: ${target}`);\n\nlet urls = new Set();\n\n// If target is a URL, start with it\nif (target.startsWith('http')) {\n  urls.add(target);\n}\n\n// Get hostname for wayback/gau\nlet hostname;\ntry {\n  hostname = target.startsWith('http') ? new URL(target).hostname : target;\n} catch {\n  hostname = target;\n}\n\n// Wayback URLs\ntry {\n  const wayback = execSync(`echo ${hostname} | waybackurls 2>/dev/null | grep -E '\\\\?.*=' | head -200 || true`, {\n    timeout: 120000,\n    maxBuffer: 20 * 1024 * 1024\n  }).toString().trim();\n  wayback.split('\\n').filter(u => u).forEach(u => urls.add(u));\n} catch (e) {\n  console.log(`[!] waybackurls error: ${e.message}`);\n}\n\n// GAU\ntry {\n  const gau = execSync(`echo ${hostname} | gau --threads 2 2>/dev/null | grep -E '\\\\?.*=' | head -200 || true`, {\n    timeout: 120000,\n    maxBuffer: 20 * 1024 * 1024\n  }).toString().trim();\n  gau.split('\\n').filter(u => u).forEach(u => urls.add(u));\n} catch (e) {\n  console.log(`[!] gau error: ${e.message}`);\n}\n\n// Katana crawl (if URL provided)\nif (target.startsWith('http')) {\n  try {\n    const katana = execSync(`katana -u ${target} -d 2 -jc -silent 2>/dev/null | head -100 || true`, {\n      timeout: 180000,\n      maxBuffer: 20 * 1024 * 1024\n    }).toString().trim();\n    katana.split('\\n').filter(u => u).forEach(u => urls.add(u));\n  } catch (e) {\n    console.log(`[!] katana error: ${e.message}`);\n  }\n}\n\nconst urlArray = [...urls].filter(u => u.startsWith('http'));\nconsole.log(`[+] Collected ${urlArray.length} URLs for testing`);\n\n// Save URLs to temp file\nconst tempFile = `/tmp/urls_${data.scanId}.txt`;\nfs.writeFileSync(tempFile, urlArray.join('\\n'));\n\ndata.urlsFile = tempFile;\ndata.results.urls_tested = urlArray.length;\n\nreturn { json: data };"
+      },
+      "id": "collect-urls",
+      "name": "Collect URLs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Run focused nuclei scan based on type\nconst { execSync } = require('child_process');\nconst fs = require('fs');\nconst data = $input.first().json;\n\nconsole.log(`[+] Running ${data.scanType} vulnerability scan...`);\n\n// Map scan types to nuclei tags\nconst tagMap = {\n  'xss': 'xss',\n  'sqli': 'sqli,sql-injection',\n  'lfi': 'lfi,rfi,path-traversal',\n  'ssrf': 'ssrf,oast',\n  'cve': 'cve',\n  'takeover': 'takeover',\n  'exposed': 'exposure,token,config',\n  'misconfig': 'misconfig,misconfiguration',\n  'all': 'cve,exposure,misconfig,takeover,xss,sqli,lfi,ssrf'\n};\n\nconst tags = tagMap[data.scanType] || tagMap['all'];\nlet vulnerabilities = [];\n\ntry {\n  // Nuclei scan with specific tags\n  const nucleiCmd = `nuclei -l ${data.urlsFile} -tags ${tags} -severity critical,high,medium -json -silent -rate-limit 100 -concurrency 20 -timeout 15 2>/dev/null || true`;\n  \n  console.log(`[*] Running: nuclei with tags: ${tags}`);\n  \n  const result = execSync(nucleiCmd, {\n    timeout: 1200000, // 20 minutes\n    maxBuffer: 100 * 1024 * 1024\n  }).toString().trim();\n  \n  result.split('\\n').filter(l => l).forEach(line => {\n    try {\n      const finding = JSON.parse(line);\n      vulnerabilities.push({\n        template: finding['template-id'] || finding.templateID,\n        name: finding.info?.name || finding.name,\n        severity: finding.info?.severity || finding.severity,\n        host: finding.host,\n        matched: finding.matched || finding['matched-at'],\n        description: finding.info?.description,\n        tags: finding.info?.tags,\n        type: data.scanType,\n        timestamp: new Date().toISOString()\n      });\n    } catch (e) {}\n  });\n  \n  console.log(`[+] Found ${vulnerabilities.length} vulnerabilities`);\n  \n} catch (e) {\n  console.log(`[!] Nuclei error: ${e.message}`);\n}\n\n// Cleanup\ntry { fs.unlinkSync(data.urlsFile); } catch (e) {}\n\n// Sort by severity\nconst severityOrder = { critical: 0, high: 1, medium: 2, low: 3 };\nvulnerabilities.sort((a, b) => (severityOrder[a.severity] || 4) - (severityOrder[b.severity] || 4));\n\ndata.results.vulnerabilities = vulnerabilities;\ndata.status = 'complete';\n\nreturn { json: data };"
+      },
+      "id": "nuclei-scan",
+      "name": "Nuclei Scan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Additional XSS testing with Dalfox if scan type includes XSS\nconst { execSync } = require('child_process');\nconst fs = require('fs');\nconst data = $input.first().json;\n\nif (data.scanType !== 'xss' && data.scanType !== 'all') {\n  console.log('[*] Skipping Dalfox - not XSS scan');\n  return { json: data };\n}\n\nconsole.log('[+] Running Dalfox XSS scan...');\n\n// Get URLs with parameters\nconst target = data.target;\nlet paramUrls = [];\n\ntry {\n  const hostname = target.startsWith('http') ? new URL(target).hostname : target;\n  const urls = execSync(`echo ${hostname} | waybackurls 2>/dev/null | grep -E '\\\\?.*=' | head -50 || true`, {\n    timeout: 60000\n  }).toString().trim();\n  paramUrls = urls.split('\\n').filter(u => u);\n} catch (e) {}\n\nif (paramUrls.length === 0) {\n  console.log('[*] No parameterized URLs found for Dalfox');\n  return { json: data };\n}\n\n// Write to temp file\nconst tempFile = `/tmp/xss_${data.scanId}.txt`;\nfs.writeFileSync(tempFile, paramUrls.join('\\n'));\n\ntry {\n  const dalfoxResult = execSync(`dalfox file ${tempFile} --silence --format json 2>/dev/null || true`, {\n    timeout: 600000,\n    maxBuffer: 50 * 1024 * 1024\n  }).toString().trim();\n  \n  dalfoxResult.split('\\n').filter(l => l).forEach(line => {\n    try {\n      const finding = JSON.parse(line);\n      if (finding.poc || finding.param) {\n        data.results.vulnerabilities.push({\n          template: 'dalfox-xss',\n          name: `XSS via ${finding.param || 'parameter'}`,\n          severity: 'high',\n          host: finding.url || data.target,\n          matched: finding.poc || finding.url,\n          description: `Reflected XSS found. PoC: ${finding.poc || 'N/A'}`,\n          tags: ['xss', 'dalfox'],\n          type: 'xss',\n          timestamp: new Date().toISOString()\n        });\n      }\n    } catch (e) {}\n  });\n  \n  console.log(`[+] Dalfox complete`);\n  \n} catch (e) {\n  console.log(`[!] Dalfox error: ${e.message}`);\n}\n\ntry { fs.unlinkSync(tempFile); } catch (e) {}\n\nreturn { json: data };"
+      },
+      "id": "dalfox-xss",
+      "name": "Dalfox XSS",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Generate summary and save results\nconst fs = require('fs');\nconst data = $input.first().json;\n\nconst critical = data.results.vulnerabilities.filter(v => v.severity === 'critical');\nconst high = data.results.vulnerabilities.filter(v => v.severity === 'high');\nconst medium = data.results.vulnerabilities.filter(v => v.severity === 'medium');\n\ndata.summary = {\n  target: data.target,\n  scanType: data.scanType,\n  scanId: data.scanId,\n  timestamp: data.timestamp,\n  completedAt: new Date().toISOString(),\n  stats: {\n    urlsTested: data.results.urls_tested,\n    totalVulns: data.results.vulnerabilities.length,\n    critical: critical.length,\n    high: high.length,\n    medium: medium.length\n  },\n  criticalFindings: critical,\n  highFindings: high,\n  mediumFindings: medium\n};\n\n// Save results\ntry {\n  const resultsDir = '/data/recon';\n  if (!fs.existsSync(resultsDir)) fs.mkdirSync(resultsDir, { recursive: true });\n  const hostname = data.target.startsWith('http') ? new URL(data.target).hostname : data.target;\n  const filename = `${resultsDir}/focused_${hostname.replace(/[^a-zA-Z0-9]/g, '_')}_${data.scanType}_${data.scanId}.json`;\n  fs.writeFileSync(filename, JSON.stringify(data, null, 2));\n  data.resultsFile = filename;\n  console.log(`[+] Results saved to: ${filename}`);\n} catch (e) {\n  console.log(`[!] Save error: ${e.message}`);\n}\n\nreturn { json: data };"
+      },
+      "id": "generate-summary",
+      "name": "Generate Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1580, 380]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.DISCORD_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"embeds\": [\n    {\n      \"title\": \"🔍 Focused Vulnerability Scan Complete\",\n      \"description\": \"**{{ $json.scanType.toUpperCase() }}** scan on **{{ $json.target }}**\",\n      \"color\": {{ $json.summary.stats.critical > 0 ? 16711680 : ($json.summary.stats.high > 0 ? 16744448 : 65280) }},\n      \"fields\": [\n        {\n          \"name\": \"📊 Results\",\n          \"value\": \"URLs Tested: **{{ $json.summary.stats.urlsTested }}**\\nTotal Vulns: **{{ $json.summary.stats.totalVulns }}**\",\n          \"inline\": true\n        },\n        {\n          \"name\": \"🚨 Severity Breakdown\",\n          \"value\": \"🔴 Critical: **{{ $json.summary.stats.critical }}**\\n🟠 High: **{{ $json.summary.stats.high }}**\\n🟡 Medium: **{{ $json.summary.stats.medium }}**\",\n          \"inline\": true\n        }\n      ],\n      \"timestamp\": \"{{ $json.summary.completedAt }}\",\n      \"footer\": {\n        \"text\": \"Scan ID: {{ $json.scanId }}\"\n      }\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "discord-notify",
+      "name": "Discord Notify",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1800, 280]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-critical",
+              "leftValue": "={{ $json.summary.stats.critical + $json.summary.stats.high }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-critical",
+      "name": "Critical/High?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1800, 480]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.DISCORD_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"content\": \"🚨 **CRITICAL/HIGH VULNERABILITIES FOUND** 🚨\\n\\n{{ $json.summary.criticalFindings.concat($json.summary.highFindings).slice(0, 5).map(v => `**${v.severity.toUpperCase()}**: ${v.name}\\n└ ${v.matched?.substring(0, 80) || v.host}`).join('\\n\\n') }}\"\n}",
+        "options": {}
+      },
+      "id": "discord-critical",
+      "name": "Discord: Critical Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2020, 380]
+    },
+    {
+      "parameters": {},
+      "id": "no-critical",
+      "name": "No Critical",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [2020, 580]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge": {
+      "main": [
+        [
+          {
+            "node": "Initialize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Initialize": {
+      "main": [
+        [
+          {
+            "node": "Collect URLs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Collect URLs": {
+      "main": [
+        [
+          {
+            "node": "Nuclei Scan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Nuclei Scan": {
+      "main": [
+        [
+          {
+            "node": "Dalfox XSS",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dalfox XSS": {
+      "main": [
+        [
+          {
+            "node": "Generate Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Summary": {
+      "main": [
+        [
+          {
+            "node": "Discord Notify",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Critical/High?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Critical/High?": {
+      "main": [
+        [
+          {
+            "node": "Discord: Critical Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Critical",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "vulnerability",
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "updatedAt": "2024-01-01T00:00:00.000Z"
+    }
+  ]
+}

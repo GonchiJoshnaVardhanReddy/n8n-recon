@@ -1,0 +1,353 @@
+{
+  "name": "Bug Bounty Recon Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "recon",
+        "options": {}
+      },
+      "id": "webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1,
+      "position": [260, 300],
+      "webhookId": "recon-webhook"
+    },
+    {
+      "parameters": {},
+      "id": "manual-trigger",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [260, 480]
+    },
+    {
+      "parameters": {
+        "mode": "combine",
+        "combineBy": "combineAll",
+        "options": {}
+      },
+      "id": "merge-triggers",
+      "name": "Merge Triggers",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 2,
+      "position": [480, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Get target from webhook or use default from config\nlet target = $input.first().json.body?.target || $input.first().json.target;\n\nif (!target) {\n  // Read from targets.txt if no target provided\n  const { execSync } = require('child_process');\n  const targets = execSync('cat /config/targets.txt | grep -v \"^#\" | head -1').toString().trim();\n  target = targets;\n}\n\nif (!target) {\n  throw new Error('No target provided. Use webhook with ?target=domain.com or add targets to config/targets.txt');\n}\n\nconst timestamp = new Date().toISOString();\nconst scanId = `scan_${Date.now()}`;\n\nreturn {\n  json: {\n    target: target,\n    scanId: scanId,\n    timestamp: timestamp,\n    status: 'started',\n    results: {\n      subdomains: [],\n      liveHosts: [],\n      ports: [],\n      technologies: [],\n      urls: [],\n      vulnerabilities: []\n    }\n  }\n};"
+      },
+      "id": "init-scan",
+      "name": "Initialize Scan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [700, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Phase 1: Subdomain Enumeration\nconst { execSync } = require('child_process');\nconst target = $input.first().json.target;\nconst scanData = $input.first().json;\n\nconsole.log(`[+] Starting subdomain enumeration for: ${target}`);\n\nlet subdomains = new Set();\n\ntry {\n  // Subfinder\n  console.log('[*] Running subfinder...');\n  const subfinder = execSync(`subfinder -d ${target} -silent -all 2>/dev/null || true`, {\n    timeout: 300000,\n    maxBuffer: 50 * 1024 * 1024\n  }).toString().trim();\n  subfinder.split('\\n').filter(s => s).forEach(s => subdomains.add(s));\n  console.log(`[+] Subfinder found: ${subfinder.split('\\n').filter(s => s).length} subdomains`);\n} catch (e) {\n  console.log(`[!] Subfinder error: ${e.message}`);\n}\n\ntry {\n  // crt.sh (Certificate Transparency)\n  console.log('[*] Querying crt.sh...');\n  const crtsh = execSync(`curl -s \"https://crt.sh/?q=%25.${target}&output=json\" 2>/dev/null | jq -r '.[].name_value' 2>/dev/null | sort -u || true`, {\n    timeout: 60000,\n    maxBuffer: 10 * 1024 * 1024\n  }).toString().trim();\n  crtsh.split('\\n').filter(s => s && !s.includes('*')).forEach(s => subdomains.add(s));\n  console.log(`[+] crt.sh found: ${crtsh.split('\\n').filter(s => s).length} entries`);\n} catch (e) {\n  console.log(`[!] crt.sh error: ${e.message}`);\n}\n\nconst subdomainArray = [...subdomains].filter(s => s && s.includes(target));\nconsole.log(`[+] Total unique subdomains: ${subdomainArray.length}`);\n\nscanData.results.subdomains = subdomainArray;\nscanData.status = 'subdomains_complete';\n\nreturn { json: scanData };"
+      },
+      "id": "subdomain-enum",
+      "name": "1. Subdomain Enumeration",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [920, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Phase 2: Live Host Detection\nconst { execSync } = require('child_process');\nconst scanData = $input.first().json;\nconst subdomains = scanData.results.subdomains;\n\nconsole.log(`[+] Checking ${subdomains.length} subdomains for live hosts...`);\n\nif (subdomains.length === 0) {\n  console.log('[!] No subdomains to check');\n  scanData.status = 'live_hosts_complete';\n  return { json: scanData };\n}\n\n// Write subdomains to temp file\nconst fs = require('fs');\nconst tempFile = `/tmp/subs_${scanData.scanId}.txt`;\nfs.writeFileSync(tempFile, subdomains.join('\\n'));\n\nlet liveHosts = [];\n\ntry {\n  // httpx for live host detection with tech detection\n  console.log('[*] Running httpx...');\n  const httpxResult = execSync(`cat ${tempFile} | httpx -silent -status-code -title -tech-detect -json 2>/dev/null || true`, {\n    timeout: 600000,\n    maxBuffer: 50 * 1024 * 1024\n  }).toString().trim();\n  \n  httpxResult.split('\\n').filter(l => l).forEach(line => {\n    try {\n      const parsed = JSON.parse(line);\n      liveHosts.push({\n        url: parsed.url,\n        status: parsed.status_code,\n        title: parsed.title || '',\n        tech: parsed.tech || [],\n        host: parsed.host\n      });\n    } catch (e) {}\n  });\n  \n  console.log(`[+] Found ${liveHosts.length} live hosts`);\n} catch (e) {\n  console.log(`[!] httpx error: ${e.message}`);\n}\n\n// Cleanup\ntry { fs.unlinkSync(tempFile); } catch (e) {}\n\nscanData.results.liveHosts = liveHosts;\nscanData.results.technologies = liveHosts.flatMap(h => h.tech).filter((v, i, a) => a.indexOf(v) === i);\nscanData.status = 'live_hosts_complete';\n\nreturn { json: scanData };"
+      },
+      "id": "live-hosts",
+      "name": "2. Live Host Detection",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1140, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Phase 3: Port Scanning\nconst { execSync } = require('child_process');\nconst scanData = $input.first().json;\nconst liveHosts = scanData.results.liveHosts;\n\nconsole.log(`[+] Starting port scan on ${liveHosts.length} live hosts...`);\n\nif (liveHosts.length === 0) {\n  console.log('[!] No live hosts to scan');\n  scanData.status = 'ports_complete';\n  return { json: scanData };\n}\n\n// Extract unique hosts\nconst hosts = [...new Set(liveHosts.map(h => h.host || new URL(h.url).hostname))];\nconst fs = require('fs');\nconst tempFile = `/tmp/hosts_${scanData.scanId}.txt`;\nfs.writeFileSync(tempFile, hosts.join('\\n'));\n\nlet portResults = [];\n\ntry {\n  // naabu for port scanning (faster than nmap for discovery)\n  console.log('[*] Running naabu port scan...');\n  const naabuResult = execSync(`naabu -l ${tempFile} -p 21,22,23,25,53,80,110,139,143,443,445,993,995,1433,1521,3306,3389,5432,5900,6379,8080,8443,9200,27017 -silent -json 2>/dev/null || true`, {\n    timeout: 900000,\n    maxBuffer: 50 * 1024 * 1024\n  }).toString().trim();\n  \n  naabuResult.split('\\n').filter(l => l).forEach(line => {\n    try {\n      const parsed = JSON.parse(line);\n      portResults.push({\n        host: parsed.host || parsed.ip,\n        port: parsed.port,\n        protocol: 'tcp'\n      });\n    } catch (e) {}\n  });\n  \n  console.log(`[+] Found ${portResults.length} open ports`);\n} catch (e) {\n  console.log(`[!] naabu error: ${e.message}`);\n}\n\n// Cleanup\ntry { fs.unlinkSync(tempFile); } catch (e) {}\n\nscanData.results.ports = portResults;\nscanData.status = 'ports_complete';\n\nreturn { json: scanData };"
+      },
+      "id": "port-scan",
+      "name": "3. Port Scanning",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1360, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Phase 4: URL & Endpoint Discovery\nconst { execSync } = require('child_process');\nconst scanData = $input.first().json;\nconst liveHosts = scanData.results.liveHosts;\n\nconsole.log(`[+] Starting URL discovery for ${liveHosts.length} hosts...`);\n\nif (liveHosts.length === 0) {\n  console.log('[!] No hosts for URL discovery');\n  scanData.status = 'urls_complete';\n  return { json: scanData };\n}\n\nconst fs = require('fs');\nconst urls = new Set();\n\n// Get unique domains\nconst domains = [...new Set(liveHosts.map(h => {\n  try { return new URL(h.url).hostname; } catch { return h.host; }\n}).filter(d => d))];\n\nfor (const domain of domains.slice(0, 10)) { // Limit to 10 domains\n  try {\n    // Wayback URLs\n    console.log(`[*] Fetching wayback URLs for ${domain}...`);\n    const wayback = execSync(`echo ${domain} | waybackurls 2>/dev/null | head -500 || true`, {\n      timeout: 120000,\n      maxBuffer: 20 * 1024 * 1024\n    }).toString().trim();\n    wayback.split('\\n').filter(u => u).forEach(u => urls.add(u));\n  } catch (e) {\n    console.log(`[!] waybackurls error for ${domain}: ${e.message}`);\n  }\n  \n  try {\n    // GAU (GetAllUrls)\n    console.log(`[*] Fetching GAU URLs for ${domain}...`);\n    const gau = execSync(`echo ${domain} | gau --threads 2 2>/dev/null | head -500 || true`, {\n      timeout: 120000,\n      maxBuffer: 20 * 1024 * 1024\n    }).toString().trim();\n    gau.split('\\n').filter(u => u).forEach(u => urls.add(u));\n  } catch (e) {\n    console.log(`[!] gau error for ${domain}: ${e.message}`);\n  }\n}\n\n// Filter and categorize URLs\nconst urlArray = [...urls].filter(u => u.startsWith('http'));\nconst interestingUrls = urlArray.filter(u => \n  /\\.(php|asp|aspx|jsp|json|xml|config|env|git|sql|bak|backup|log|txt)$/i.test(u) ||\n  /(admin|login|api|upload|config|backup|debug|test|dev)/i.test(u) ||\n  /[?&](id|user|pass|token|key|secret|api|auth|redirect|url|path|file)=/i.test(u)\n);\n\nconsole.log(`[+] Total URLs found: ${urlArray.length}`);\nconsole.log(`[+] Interesting URLs: ${interestingUrls.length}`);\n\nscanData.results.urls = {\n  total: urlArray.length,\n  interesting: interestingUrls.slice(0, 100),\n  all: urlArray.slice(0, 500)\n};\nscanData.status = 'urls_complete';\n\nreturn { json: scanData };"
+      },
+      "id": "url-discovery",
+      "name": "4. URL Discovery",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1580, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Phase 5: Vulnerability Scanning with Nuclei\nconst { execSync } = require('child_process');\nconst scanData = $input.first().json;\nconst liveHosts = scanData.results.liveHosts;\n\nconsole.log(`[+] Starting nuclei vulnerability scan...`);\n\nif (liveHosts.length === 0) {\n  console.log('[!] No hosts to scan');\n  scanData.status = 'vuln_scan_complete';\n  return { json: scanData };\n}\n\nconst fs = require('fs');\n\n// Prepare URLs for nuclei\nconst targetUrls = liveHosts.map(h => h.url).filter(u => u);\nconst tempFile = `/tmp/targets_${scanData.scanId}.txt`;\nfs.writeFileSync(tempFile, targetUrls.join('\\n'));\n\nlet vulnerabilities = [];\n\ntry {\n  console.log(`[*] Running nuclei on ${targetUrls.length} targets...`);\n  \n  // Run nuclei with balanced settings\n  const nucleiResult = execSync(`nuclei -l ${tempFile} -severity critical,high,medium -json -silent -rate-limit 150 -concurrency 25 -timeout 10 -retries 2 -et dos,fuzz 2>/dev/null || true`, {\n    timeout: 1800000, // 30 minutes max\n    maxBuffer: 100 * 1024 * 1024\n  }).toString().trim();\n  \n  nucleiResult.split('\\n').filter(l => l).forEach(line => {\n    try {\n      const finding = JSON.parse(line);\n      vulnerabilities.push({\n        template: finding['template-id'] || finding.templateID,\n        name: finding.info?.name || finding.name,\n        severity: finding.info?.severity || finding.severity,\n        host: finding.host,\n        matched: finding.matched || finding['matched-at'],\n        description: finding.info?.description,\n        reference: finding.info?.reference,\n        tags: finding.info?.tags,\n        timestamp: new Date().toISOString()\n      });\n    } catch (e) {}\n  });\n  \n  console.log(`[+] Found ${vulnerabilities.length} potential vulnerabilities`);\n  \n  // Sort by severity\n  const severityOrder = { critical: 0, high: 1, medium: 2, low: 3 };\n  vulnerabilities.sort((a, b) => (severityOrder[a.severity] || 4) - (severityOrder[b.severity] || 4));\n  \n} catch (e) {\n  console.log(`[!] Nuclei error: ${e.message}`);\n}\n\n// Cleanup\ntry { fs.unlinkSync(tempFile); } catch (e) {}\n\nscanData.results.vulnerabilities = vulnerabilities;\nscanData.status = 'vuln_scan_complete';\n\nreturn { json: scanData };"
+      },
+      "id": "vuln-scan",
+      "name": "5. Vulnerability Scan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1800, 380]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Generate scan summary and prepare Discord notification\nconst scanData = $input.first().json;\n\nconst summary = {\n  target: scanData.target,\n  scanId: scanData.scanId,\n  timestamp: scanData.timestamp,\n  completedAt: new Date().toISOString(),\n  stats: {\n    subdomains: scanData.results.subdomains?.length || 0,\n    liveHosts: scanData.results.liveHosts?.length || 0,\n    openPorts: scanData.results.ports?.length || 0,\n    technologies: scanData.results.technologies?.length || 0,\n    urlsFound: scanData.results.urls?.total || 0,\n    interestingUrls: scanData.results.urls?.interesting?.length || 0,\n    vulnerabilities: scanData.results.vulnerabilities?.length || 0\n  },\n  criticalFindings: scanData.results.vulnerabilities?.filter(v => v.severity === 'critical') || [],\n  highFindings: scanData.results.vulnerabilities?.filter(v => v.severity === 'high') || [],\n  mediumFindings: scanData.results.vulnerabilities?.filter(v => v.severity === 'medium') || []\n};\n\n// Save results to file\nconst fs = require('fs');\nconst resultsDir = '/data/recon';\ntry {\n  if (!fs.existsSync(resultsDir)) fs.mkdirSync(resultsDir, { recursive: true });\n  const filename = `${resultsDir}/${scanData.target.replace(/[^a-zA-Z0-9]/g, '_')}_${scanData.scanId}.json`;\n  fs.writeFileSync(filename, JSON.stringify(scanData, null, 2));\n  summary.resultsFile = filename;\n  console.log(`[+] Results saved to: ${filename}`);\n} catch (e) {\n  console.log(`[!] Could not save results: ${e.message}`);\n}\n\nscanData.summary = summary;\nscanData.status = 'complete';\n\nreturn { json: scanData };"
+      },
+      "id": "generate-summary",
+      "name": "6. Generate Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2020, 380]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.DISCORD_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"embeds\": [\n    {\n      \"title\": \"🎯 Bug Bounty Recon Complete\",\n      \"description\": \"Scan completed for **{{ $json.target }}**\",\n      \"color\": {{ $json.summary.criticalFindings.length > 0 ? 16711680 : ($json.summary.highFindings.length > 0 ? 16744448 : 65280) }},\n      \"fields\": [\n        {\n          \"name\": \"📊 Scan Statistics\",\n          \"value\": \"🌐 Subdomains: **{{ $json.summary.stats.subdomains }}**\\n🟢 Live Hosts: **{{ $json.summary.stats.liveHosts }}**\\n🔌 Open Ports: **{{ $json.summary.stats.openPorts }}**\\n🔗 URLs Found: **{{ $json.summary.stats.urlsFound }}**\",\n          \"inline\": true\n        },\n        {\n          \"name\": \"🚨 Vulnerabilities\",\n          \"value\": \"🔴 Critical: **{{ $json.summary.criticalFindings.length }}**\\n🟠 High: **{{ $json.summary.highFindings.length }}**\\n🟡 Medium: **{{ $json.summary.mediumFindings.length }}**\",\n          \"inline\": true\n        }\n      ],\n      \"timestamp\": \"{{ $json.summary.completedAt }}\",\n      \"footer\": {\n        \"text\": \"Scan ID: {{ $json.scanId }}\"\n      }\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "discord-summary",
+      "name": "Discord: Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2240, 280]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "vuln-check",
+              "leftValue": "={{ $json.summary.criticalFindings.length + $json.summary.highFindings.length }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-critical",
+      "name": "Has Critical/High?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2240, 480]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Send detailed alerts for critical/high findings\nconst scanData = $input.first().json;\nconst criticalAndHigh = [\n  ...scanData.summary.criticalFindings,\n  ...scanData.summary.highFindings\n].slice(0, 10); // Limit to 10 findings\n\nconst embeds = criticalAndHigh.map(vuln => ({\n  title: `${vuln.severity === 'critical' ? '🔴' : '🟠'} ${vuln.name || vuln.template}`,\n  description: vuln.description?.substring(0, 200) || 'No description',\n  color: vuln.severity === 'critical' ? 16711680 : 16744448,\n  fields: [\n    {\n      name: 'Host',\n      value: vuln.host || 'N/A',\n      inline: true\n    },\n    {\n      name: 'Severity',\n      value: vuln.severity?.toUpperCase() || 'N/A',\n      inline: true\n    },\n    {\n      name: 'Template',\n      value: vuln.template || 'N/A',\n      inline: true\n    },\n    {\n      name: 'Matched At',\n      value: vuln.matched?.substring(0, 100) || 'N/A',\n      inline: false\n    }\n  ],\n  timestamp: vuln.timestamp\n}));\n\nreturn { json: { embeds, webhookUrl: process.env.DISCORD_WEBHOOK_URL } };"
+      },
+      "id": "format-alerts",
+      "name": "Format Alerts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2460, 380]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.DISCORD_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"content\": \"🚨 **CRITICAL/HIGH VULNERABILITIES FOUND** 🚨\",\n  \"embeds\": {{ JSON.stringify($json.embeds.slice(0, 10)) }}\n}",
+        "options": {}
+      },
+      "id": "discord-alerts",
+      "name": "Discord: Alerts",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2680, 380]
+    },
+    {
+      "parameters": {},
+      "id": "no-critical",
+      "name": "No Critical Findings",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [2460, 580]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [
+        [
+          {
+            "node": "Merge Triggers",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Merge Triggers",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge Triggers": {
+      "main": [
+        [
+          {
+            "node": "Initialize Scan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Initialize Scan": {
+      "main": [
+        [
+          {
+            "node": "1. Subdomain Enumeration",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "1. Subdomain Enumeration": {
+      "main": [
+        [
+          {
+            "node": "2. Live Host Detection",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "2. Live Host Detection": {
+      "main": [
+        [
+          {
+            "node": "3. Port Scanning",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "3. Port Scanning": {
+      "main": [
+        [
+          {
+            "node": "4. URL Discovery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "4. URL Discovery": {
+      "main": [
+        [
+          {
+            "node": "5. Vulnerability Scan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "5. Vulnerability Scan": {
+      "main": [
+        [
+          {
+            "node": "6. Generate Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "6. Generate Summary": {
+      "main": [
+        [
+          {
+            "node": "Discord: Summary",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Has Critical/High?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Critical/High?": {
+      "main": [
+        [
+          {
+            "node": "Format Alerts",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Critical Findings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Alerts": {
+      "main": [
+        [
+          {
+            "node": "Discord: Alerts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "recon",
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "updatedAt": "2024-01-01T00:00:00.000Z"
+    },
+    {
+      "name": "bug-bounty",
+      "createdAt": "2024-01-01T00:00:00.000Z",
+      "updatedAt": "2024-01-01T00:00:00.000Z"
+    }
+  ],
+  "triggerCount": 2,
+  "updatedAt": "2024-01-01T00:00:00.000Z",
+  "versionId": "1"
+}

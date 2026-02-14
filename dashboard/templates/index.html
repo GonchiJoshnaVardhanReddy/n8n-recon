@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Bug Bounty Recon Dashboard</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        .severity-critical { background-color: #dc2626; }
+        .severity-high { background-color: #ea580c; }
+        .severity-medium { background-color: #ca8a04; }
+        .severity-low { background-color: #2563eb; }
+        .severity-info { background-color: #6b7280; }
+        .card-hover:hover { transform: translateY(-2px); box-shadow: 0 10px 25px rgba(0,0,0,0.3); }
+        body { background: linear-gradient(135deg, #1a1a2e 0%, #16213e 50%, #0f3460 100%); }
+        .glass { background: rgba(255,255,255,0.05); backdrop-filter: blur(10px); border: 1px solid rgba(255,255,255,0.1); }
+    </style>
+</head>
+<body class="min-h-screen text-white">
+    <div class="container mx-auto px-4 py-8">
+        <!-- Header -->
+        <header class="mb-8">
+            <h1 class="text-4xl font-bold mb-2">🎯 Bug Bounty Recon Dashboard</h1>
+            <p class="text-gray-400">Monitor your reconnaissance results in real-time</p>
+        </header>
+
+        <!-- Stats Cards -->
+        <div id="stats-container" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4 mb-8">
+            <div class="glass rounded-xl p-6 card-hover transition-all">
+                <div class="text-3xl font-bold text-blue-400" id="stat-scans">-</div>
+                <div class="text-gray-400 text-sm">Total Scans</div>
+            </div>
+            <div class="glass rounded-xl p-6 card-hover transition-all">
+                <div class="text-3xl font-bold text-green-400" id="stat-targets">-</div>
+                <div class="text-gray-400 text-sm">Unique Targets</div>
+            </div>
+            <div class="glass rounded-xl p-6 card-hover transition-all">
+                <div class="text-3xl font-bold text-yellow-400" id="stat-vulns">-</div>
+                <div class="text-gray-400 text-sm">Total Vulnerabilities</div>
+            </div>
+            <div class="glass rounded-xl p-6 card-hover transition-all">
+                <div class="text-3xl font-bold text-red-500" id="stat-critical">-</div>
+                <div class="text-gray-400 text-sm">Critical Findings</div>
+            </div>
+            <div class="glass rounded-xl p-6 card-hover transition-all">
+                <div class="text-3xl font-bold text-orange-500" id="stat-high">-</div>
+                <div class="text-gray-400 text-sm">High Findings</div>
+            </div>
+        </div>
+
+        <!-- Tabs -->
+        <div class="flex space-x-4 mb-6">
+            <button onclick="showTab('scans')" id="tab-scans" class="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 transition">
+                📋 Scans
+            </button>
+            <button onclick="showTab('vulnerabilities')" id="tab-vulnerabilities" class="px-4 py-2 rounded-lg glass hover:bg-white/10 transition">
+                🚨 Vulnerabilities
+            </button>
+            <button onclick="showTab('subdomains')" id="tab-subdomains" class="px-4 py-2 rounded-lg glass hover:bg-white/10 transition">
+                🌐 Subdomains
+            </button>
+        </div>
+
+        <!-- Scans Tab -->
+        <div id="content-scans" class="glass rounded-xl p-6">
+            <h2 class="text-2xl font-bold mb-4">Recent Scans</h2>
+            <div id="scans-list" class="space-y-4">
+                <p class="text-gray-400">Loading scans...</p>
+            </div>
+        </div>
+
+        <!-- Vulnerabilities Tab -->
+        <div id="content-vulnerabilities" class="glass rounded-xl p-6 hidden">
+            <h2 class="text-2xl font-bold mb-4">All Vulnerabilities</h2>
+            <div id="vulns-list" class="space-y-3">
+                <p class="text-gray-400">Loading vulnerabilities...</p>
+            </div>
+        </div>
+
+        <!-- Subdomains Tab -->
+        <div id="content-subdomains" class="glass rounded-xl p-6 hidden">
+            <h2 class="text-2xl font-bold mb-4">Discovered Subdomains</h2>
+            <div id="subs-list" class="space-y-4">
+                <p class="text-gray-400">Loading subdomains...</p>
+            </div>
+        </div>
+
+        <!-- Scan Details Modal -->
+        <div id="modal" class="fixed inset-0 bg-black/80 hidden z-50 overflow-y-auto">
+            <div class="min-h-screen flex items-center justify-center p-4">
+                <div class="glass rounded-xl p-6 max-w-4xl w-full max-h-[90vh] overflow-y-auto">
+                    <div class="flex justify-between items-center mb-4">
+                        <h3 class="text-2xl font-bold" id="modal-title">Scan Details</h3>
+                        <button onclick="closeModal()" class="text-gray-400 hover:text-white text-2xl">&times;</button>
+                    </div>
+                    <div id="modal-content"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const API_BASE = window.location.origin;
+
+        // Fetch and display stats
+        async function loadStats() {
+            try {
+                const resp = await fetch(`${API_BASE}/api/stats`);
+                const stats = await resp.json();
+                document.getElementById('stat-scans').textContent = stats.totalScans;
+                document.getElementById('stat-targets').textContent = stats.uniqueTargets;
+                document.getElementById('stat-vulns').textContent = stats.totalVulnerabilities;
+                document.getElementById('stat-critical').textContent = stats.criticalFindings;
+                document.getElementById('stat-high').textContent = stats.highFindings;
+            } catch (e) {
+                console.error('Error loading stats:', e);
+            }
+        }
+
+        // Fetch and display scans
+        async function loadScans() {
+            try {
+                const resp = await fetch(`${API_BASE}/api/scans`);
+                const scans = await resp.json();
+                
+                const container = document.getElementById('scans-list');
+                if (scans.length === 0) {
+                    container.innerHTML = '<p class="text-gray-400">No scans found. Run a recon workflow to see results here.</p>';
+                    return;
+                }
+
+                container.innerHTML = scans.map(scan => `
+                    <div class="bg-white/5 rounded-lg p-4 hover:bg-white/10 cursor-pointer transition" onclick="showScanDetails('${scan.file}')">
+                        <div class="flex justify-between items-start">
+                            <div>
+                                <h3 class="text-lg font-semibold text-blue-400">${scan.target}</h3>
+                                <p class="text-gray-400 text-sm">${new Date(scan.timestamp).toLocaleString()}</p>
+                            </div>
+                            <span class="px-3 py-1 rounded-full text-xs ${scan.status === 'complete' ? 'bg-green-600' : 'bg-yellow-600'}">
+                                ${scan.status}
+                            </span>
+                        </div>
+                        <div class="flex space-x-6 mt-3 text-sm">
+                            <span>🌐 ${scan.stats.subdomains} subdomains</span>
+                            <span>🟢 ${scan.stats.liveHosts} live</span>
+                            <span>🔌 ${scan.stats.ports} ports</span>
+                            <span>🚨 ${scan.stats.vulnerabilities} vulns</span>
+                        </div>
+                    </div>
+                `).join('');
+            } catch (e) {
+                console.error('Error loading scans:', e);
+            }
+        }
+
+        // Fetch and display vulnerabilities
+        async function loadVulnerabilities() {
+            try {
+                const resp = await fetch(`${API_BASE}/api/vulnerabilities`);
+                const vulns = await resp.json();
+                
+                const container = document.getElementById('vulns-list');
+                if (vulns.length === 0) {
+                    container.innerHTML = '<p class="text-gray-400">No vulnerabilities found yet.</p>';
+                    return;
+                }
+
+                container.innerHTML = vulns.map(v => `
+                    <div class="bg-white/5 rounded-lg p-4">
+                        <div class="flex items-start justify-between">
+                            <div class="flex-1">
+                                <div class="flex items-center space-x-2">
+                                    <span class="px-2 py-1 rounded text-xs text-white severity-${v.severity}">${v.severity?.toUpperCase()}</span>
+                                    <h4 class="font-semibold">${v.name || v.template}</h4>
+                                </div>
+                                <p class="text-gray-400 text-sm mt-1">${v.target} - ${v.host || ''}</p>
+                                <p class="text-gray-500 text-xs mt-1">${v.matched?.substring(0, 100) || ''}</p>
+                            </div>
+                        </div>
+                    </div>
+                `).join('');
+            } catch (e) {
+                console.error('Error loading vulnerabilities:', e);
+            }
+        }
+
+        // Fetch and display subdomains
+        async function loadSubdomains() {
+            try {
+                const resp = await fetch(`${API_BASE}/api/subdomains`);
+                const subs = await resp.json();
+                
+                const container = document.getElementById('subs-list');
+                const targets = Object.keys(subs);
+                
+                if (targets.length === 0) {
+                    container.innerHTML = '<p class="text-gray-400">No subdomains discovered yet.</p>';
+                    return;
+                }
+
+                container.innerHTML = targets.map(target => `
+                    <div class="bg-white/5 rounded-lg p-4">
+                        <h4 class="font-semibold text-blue-400 mb-2">${target} (${subs[target].length} subdomains)</h4>
+                        <div class="flex flex-wrap gap-2 max-h-40 overflow-y-auto">
+                            ${subs[target].slice(0, 50).map(s => `
+                                <span class="px-2 py-1 bg-white/10 rounded text-sm">${s}</span>
+                            `).join('')}
+                            ${subs[target].length > 50 ? `<span class="px-2 py-1 text-gray-400">+${subs[target].length - 50} more</span>` : ''}
+                        </div>
+                    </div>
+                `).join('');
+            } catch (e) {
+                console.error('Error loading subdomains:', e);
+            }
+        }
+
+        // Show scan details in modal
+        async function showScanDetails(filename) {
+            try {
+                const resp = await fetch(`${API_BASE}/api/scans/${filename}`);
+                const scan = await resp.json();
+                
+                document.getElementById('modal-title').textContent = `Scan: ${scan.target}`;
+                document.getElementById('modal-content').innerHTML = `
+                    <div class="space-y-4">
+                        <div class="grid grid-cols-2 gap-4 text-sm">
+                            <div><span class="text-gray-400">Scan ID:</span> ${scan.scanId}</div>
+                            <div><span class="text-gray-400">Status:</span> ${scan.status}</div>
+                            <div><span class="text-gray-400">Started:</span> ${new Date(scan.timestamp).toLocaleString()}</div>
+                            <div><span class="text-gray-400">Target:</span> ${scan.target}</div>
+                        </div>
+                        
+                        <div>
+                            <h4 class="font-semibold mb-2">Subdomains (${scan.results?.subdomains?.length || 0})</h4>
+                            <div class="bg-black/30 rounded p-3 max-h-40 overflow-y-auto text-sm">
+                                ${(scan.results?.subdomains || []).join('<br>') || 'None found'}
+                            </div>
+                        </div>
+                        
+                        <div>
+                            <h4 class="font-semibold mb-2">Live Hosts (${scan.results?.liveHosts?.length || 0})</h4>
+                            <div class="bg-black/30 rounded p-3 max-h-40 overflow-y-auto text-sm">
+                                ${(scan.results?.liveHosts || []).map(h => `${h.url} [${h.status}] ${h.title || ''}`).join('<br>') || 'None found'}
+                            </div>
+                        </div>
+                        
+                        <div>
+                            <h4 class="font-semibold mb-2">Technologies Detected</h4>
+                            <div class="flex flex-wrap gap-2">
+                                ${(scan.results?.technologies || []).map(t => `<span class="px-2 py-1 bg-blue-600/30 rounded text-sm">${t}</span>`).join('') || 'None detected'}
+                            </div>
+                        </div>
+                        
+                        <div>
+                            <h4 class="font-semibold mb-2">Vulnerabilities (${scan.results?.vulnerabilities?.length || 0})</h4>
+                            <div class="space-y-2 max-h-60 overflow-y-auto">
+                                ${(scan.results?.vulnerabilities || []).map(v => `
+                                    <div class="bg-black/30 rounded p-2 text-sm">
+                                        <span class="px-2 py-0.5 rounded text-xs severity-${v.severity}">${v.severity}</span>
+                                        <span class="font-semibold ml-2">${v.name || v.template}</span>
+                                        <div class="text-gray-400 text-xs mt-1">${v.host}</div>
+                                    </div>
+                                `).join('') || 'None found'}
+                            </div>
+                        </div>
+                    </div>
+                `;
+                document.getElementById('modal').classList.remove('hidden');
+            } catch (e) {
+                console.error('Error loading scan details:', e);
+            }
+        }
+
+        function closeModal() {
+            document.getElementById('modal').classList.add('hidden');
+        }
+
+        function showTab(tab) {
+            ['scans', 'vulnerabilities', 'subdomains'].forEach(t => {
+                document.getElementById(`content-${t}`).classList.add('hidden');
+                document.getElementById(`tab-${t}`).classList.remove('bg-blue-600');
+                document.getElementById(`tab-${t}`).classList.add('glass');
+            });
+            document.getElementById(`content-${tab}`).classList.remove('hidden');
+            document.getElementById(`tab-${tab}`).classList.add('bg-blue-600');
+            document.getElementById(`tab-${tab}`).classList.remove('glass');
+        }
+
+        // Auto-refresh every 30 seconds
+        setInterval(() => {
+            loadStats();
+            loadScans();
+        }, 30000);
+
+        // Initial load
+        loadStats();
+        loadScans();
+        loadVulnerabilities();
+        loadSubdomains();
+    </script>
+</body>
+</html>
